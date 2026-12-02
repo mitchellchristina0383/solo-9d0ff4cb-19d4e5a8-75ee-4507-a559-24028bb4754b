@@ -7,9 +7,18 @@ services:
     environment:
       DRILL_DB: /data/drill.db
       PORT: "8000"
+      # 过期邀约后台分批清理参数（默认值与 store.py 一致；调小批次可观察更明显的清理过程）
+      CLEANUP_BATCH: "500"
+      CLEANUP_INTERVAL: "0.2"
     volumes:
       - drill-data:/data
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/cleanup/status', timeout=5); sys.exit(0 if r.status==200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 8s
 
 volumes:
   drill-data:

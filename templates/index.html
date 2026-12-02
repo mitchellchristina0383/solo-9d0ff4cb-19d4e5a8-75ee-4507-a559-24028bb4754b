@@ -29,6 +29,8 @@ h2 { font-size:15px; margin:0 0 10px; color:var(--blue); }
 .pill.reservation { background:#713f12; color:#fde68a; }
 .pill.lease { background:#14532d; color:#bbf7d0; }
 .pill.offer { background:#1e3a8a; color:#bfdbfe; }
+.pill.cleaning { background:#1e3a8a; color:#bfdbfe; }
+.pill.done { background:#14532d; color:#bbf7d0; }
 form { margin:0; }
 label { display:block; font-size:12px; color:var(--muted); margin:8px 0 3px; }
 input { width:100%; padding:7px 9px; border-radius:6px; border:1px solid var(--line);
@@ -85,6 +87,17 @@ details summary { cursor:pointer; color:var(--muted); }
           交接时刻 <b class="mono">{{ st.retire.handover_text }}</b>
         {% endif %}
       </div>
+      <div class="kv">过期邀约后台清理<br>
+        <b style="font-size:18px" id="cleanup-pending" class="mono">{{ cleanup_pending }}</b>
+        <span class="kv">条待清理</span>
+        <span id="cleanup-state" class="pill {{ 'cleaning' if cleanup_pending > 0 else 'done' }}">
+          {{ '后台分批清理中' if cleanup_pending > 0 else '无积压' }}
+        </span>
+        <br><span class="note" id="cleanup-detail">
+          {% if cleanup_pending > 0 %}快进已生效：过期邀约在判定中视为已删除，租约表已隐藏；后台按批删除中。
+          {% else %}过期邀约到期即视为删除，由后台分批物理清理；重启服务也会自动续清。{% endif %}
+        </span>
+      </div>
     </div>
 
     {% if st.retire %}
@@ -123,15 +136,18 @@ details summary { cursor:pointer; color:var(--muted); }
           <div><label>租期（秒）</label><input name="lease_seconds" value="{{ st.lease_seconds }}"></div>
         </div>
         <div class="row" style="margin-top:10px"><button class="ghost">保存地址池</button></div>
-        <p class="note">已有租约时不能修改地址池；可先重置演练。</p>
+        <p class="note">仍有有效租约或保留的到期正式租约时不能修改地址池；快进后过期邀约视为已删除，不阻塞改池（后台仍在分批物理清理）。需要彻底重来可先重置演练。</p>
       </form>
       <hr>
       <form method="post" action="{{ url_for('tick') }}">
         <label>推进演练时钟（秒）</label>
         <div class="row">
           <div><input name="seconds" value="300" placeholder="300"></div>
-          <button>推进</button>
+          <button>快进</button>
         </div>
+        <p class="note">快进提交新时钟后立即返回：越过到期点的邀约立刻视为已删除
+          （申请 / 改池 / 交接 / 租约表均按此判定），物理删除由后台分批完成，
+          上方“过期邀约后台清理”实时显示剩余条数；连续快进或服务重启后积压都会自动清完。</p>
       </form>
     </div>
 
@@ -314,10 +330,44 @@ details summary { cursor:pointer; color:var(--muted); }
         <li>退池登记即生效：区间内停止新预留、新申请和新确认（旧预留同样不可确认）。</li>
         <li>既有租约继续有效，续租最多延到交接时刻；区间外照常办理。</li>
         <li>区间内仍有占用的租约或邀约时列出地址并拒绝交接；全部释放或到期后才可交接。</li>
+        <li>快进只提交新时钟：过期邀约立即视为已删除并从租约表隐藏（到期的正式租约仍显示“已到期”），后台分批清理；重启自动续清。</li>
         <li>所有写操作串行事务，确认 / 续租与退池交错时以先提交者的状态为准。</li>
       </ul>
     </div>
   </div>
 </div>
+<script>
+(function () {
+  var pendingEl = document.getElementById('cleanup-pending');
+  var stateEl = document.getElementById('cleanup-state');
+  var detailEl = document.getElementById('cleanup-detail');
+  if (!pendingEl) return;
+  var statusUrl = {{ url_for('cleanup_status') | tojson }};
+  function render(d) {
+    pendingEl.textContent = d.pending;
+    if (d.pending > 0) {
+      stateEl.className = 'pill cleaning';
+      stateEl.textContent = d.alive ? '后台分批清理中' : '清理线程未运行';
+      detailEl.textContent = '本进程已删除 ' + d.deleted_total +
+        ' 条（' + d.batches + ' 批，每批 ' + d.batch_size + ' 条）；' +
+        '清理期间其他操作照常，同一地址的新邀约 / 租约不受影响。' +
+        (d.last_error ? (' 清理报错：' + d.last_error) : '');
+    } else {
+      stateEl.className = 'pill done';
+      stateEl.textContent = '无积压';
+      detailEl.textContent = d.deleted_total > 0
+        ? ('本次启动已分批清理 ' + d.deleted_total + ' 条过期邀约；重启后也会自动续清。')
+        : '过期邀约到期即视为删除，由后台分批物理清理；重启服务也会自动续清。';
+    }
+  }
+  function poll() {
+    fetch(statusUrl, { headers: { 'Accept': 'application/json' } })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (d) { if (d) render(d); })
+      .catch(function () { /* 跳转 / 瞬时失败时下一轮再试 */ });
+  }
+  setInterval(poll, 1000);
+})();
+</script>
 </body>
 </html>

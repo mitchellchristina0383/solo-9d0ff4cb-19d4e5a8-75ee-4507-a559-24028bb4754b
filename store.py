@@ -14,6 +14,20 @@
     - 区间外照常办理。
 * 区间内仍有未到期的租约或邀约时，网页列出这些占用地址并拒绝交接；
   全部释放或到期后（时钟推进到其到期之后）才显示可交接。
+
+### 快进与过期邀约的后台清理
+
+* ``tick`` 只在一个短事务里提交新时钟与事件，**不在请求内删除过期邀约**，
+  因此一口气拨过大量邀约到期点时网页也能立即返回。
+* 时钟提交后，所有规则判定（申请 / 预留 / 改池 / 交接 / 页面展示）都按
+  ``expires_at <= clock`` 把过期邀约视为已删除，与它是否已被物理清理无关。
+* 过期邀约行由 ``OfferCleaner`` 守护线程按批（默认每批 500 条，每批一个
+  ``BEGIN IMMEDIATE`` 短事务）删除；积压连续时不停顿地连续删批，空闲时由
+  ``tick`` 唤醒或按间隔轮询。
+* 清理依据就是 ``leases`` 表本身：服务重启后 Cleaner 启动即先 drain 一轮，
+  所以“清理中重启 / 连续快进”后积压仍会自动清完；沿用同一 SQLite 文件与卷。
+* 到期的正式租约（``state='active'``）不参与清理，照旧保留并在租约表显示
+  “已到期”；租约表对过期邀约则立即隐藏。
 """
 import re
 import sqlite3
@@ -26,6 +40,10 @@ DEFAULT_POOL_SIZE = 254          # 192.0.2.1 - 192.0.2.254
 DEFAULT_LEASE_SECONDS = 3600
 OFFER_SECONDS = 300
 MAX_POOL_SIZE = 65534
+
+# 过期邀约后台分批清理：每批删除条数与空闲轮询间隔（秒）
+OFFER_CLEANUP_BATCH = 500
+OFFER_CLEANUP_IDLE = 0.2
 
 RETIRE_NONE = "none"
 RETIRE_EFFECTIVE = "effective"
@@ -269,6 +287,10 @@ class Store:
         effective = self.cfg("retire_state") == RETIRE_EFFECTIVE
         rows = []
         for r in self._conn().execute("SELECT * FROM leases ORDER BY ip").fetchall():
+            # 过期邀约在快进生效后即视为已删除：租约表立即隐藏，
+            # 物理行由后台分批清理；到期的正式租约照旧保留并显示“已到期”。
+            if r["state"] == "offered" and r["expires_at"] <= now:
+                continue
             if r["expires_at"] <= now:
                 display = "expired"
             elif r["state"] == "offered":
@@ -342,8 +364,17 @@ class Store:
         if lease_seconds <= 0:
             raise RuleError("租期秒数必须为正")
         with self.tx() as conn:
-            if conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0]:
-                raise RuleError("已有租约记录，不能再改地址池")
+            now = int(self.cfg("clock"))
+            # 过期邀约快进后即视为已删除（后台分批物理清理），不阻塞改池；
+            # 到期的正式租约仍保留在表中，照旧阻止改池，需要重来请重置演练。
+            blocking = conn.execute(
+                "SELECT COUNT(*) FROM leases WHERE NOT "
+                "(state='offered' AND expires_at<=?)", (now,)).fetchone()[0]
+            if blocking:
+                raise RuleError(
+                    "仍有有效租约 / 未过期邀约 / 保留的到期正式租约记录，"
+                    "不能再改地址池（过期邀约会在快进后由后台自动清理）；"
+                    "可先重置演练")
             if self.cfg("retire_state") != RETIRE_NONE:
                 raise RuleError("已有退池计划，不能再改地址池")
             self._set(conn, "pool_start", start)
@@ -459,20 +490,66 @@ class Store:
                         % (fmt_ipv4(start), fmt_ipv4(end)))
         return {"start": start, "end": end}
 
-    # ------------------------------------------------------------------ 终端
+    # ------------------------------------------------------------------ 时钟 / 清理
     def tick(self, seconds):
+        """推进演练时钟并立即提交；不在此删除过期邀约。
+
+        快进只改时钟（加一条事件），所以即使一次越过大量邀约到期点，
+        请求也能很快返回。过期邀约按 ``expires_at<=clock`` 在所有判定中
+        视为已删除，物理清理交给 :class:`OfferCleaner` 后台分批完成。
+        """
         seconds = parse_int(seconds, "推进秒数")
         if seconds < 0:
             raise RuleError("演练时钟只能向前推进")
         with self.tx() as conn:
             now = int(self.cfg("clock")) + seconds
             self._set(conn, "clock", now)
-            # 过期的邀约自动失效（邀约只是短期占位，不产生租约）
-            conn.execute(
-                "DELETE FROM leases WHERE state='offered' AND expires_at<=?", (now,))
             self._event(conn, now, "tick", None, "演练时钟推进 %d 秒" % seconds)
         return now
 
+    def pending_offer_count(self):
+        """待物理清理的过期邀约条数（按当前时钟判定，与清理进度无关）。"""
+        now = self.clock
+        return int(self._conn().execute(
+            "SELECT COUNT(*) FROM leases "
+            "WHERE state='offered' AND expires_at<=?", (now,)).fetchone()[0])
+
+    def cleanup_expired_offers(self, batch_size=OFFER_CLEANUP_BATCH):
+        """删除一批过期邀约，返回本批删除条数（0 表示无积压）。
+
+        整批在一个 ``BEGIN IMMEDIATE`` 短事务内完成：先在事务中按主键
+        选出本批 ip，再按主键删除。写事务串行化保证：若某地址的过期邀约
+        刚被 ``apply`` 的 ``INSERT OR REPLACE`` 换成新邀约，清理事务要么
+        看到旧行（删除旧行，且新申请无法插入）、要么看到新行（未到期，
+        不会被选中），绝不会删掉同一地址的新邀约 / 正式租约。
+        """
+        batch_size = max(1, int(batch_size))
+        with self.tx() as conn:
+            now = int(self.cfg("clock"))
+            rows = conn.execute(
+                "SELECT ip FROM leases WHERE state='offered' "
+                "AND expires_at<=? ORDER BY ip LIMIT ?",
+                (now, batch_size)).fetchall()
+            if not rows:
+                return 0
+            conn.executemany("DELETE FROM leases WHERE ip=?",
+                             [(r["ip"],) for r in rows])
+            return len(rows)
+
+    def drain_expired_offers(self, batch_size=OFFER_CLEANUP_BATCH,
+                             max_batches=100000):
+        """同步清完所有过期邀约（测试 / 脚本 / 启动恢复用）。"""
+        total = 0
+        batches = 0
+        while batches < max_batches:
+            deleted = self.cleanup_expired_offers(batch_size)
+            total += deleted
+            batches += 1
+            if deleted < batch_size:
+                break
+        return {"deleted": total, "batches": batches}
+
+    # ------------------------------------------------------------------ 终端
     def _pick_free(self, conn, now):
         start, end = self.pool()
         for ip in range(start, end + 1):
@@ -675,3 +752,80 @@ class Store:
             for key, value in DEFAULT_CONFIG.items():
                 self._set(conn, key, value)
             self._set(conn, "clock", int(time.time()))
+
+
+class OfferCleaner:
+    """后台分批清理过期邀约的守护线程。
+
+    生命周期与 Web 进程一致（``app.py`` 启动时 ``start()``）：
+
+    * 启动后立刻进入清理循环，因此服务重启（包括清理途中被杀）后，
+      残留在 ``leases`` 表里的过期邀约积压会被自动续清；
+    * 每批调用 :meth:`Store.cleanup_expired_offers`，一批一个短写事务；
+      删满一批说明可能还有积压，立即继续下一批，不做无谓等待；
+    * 删不满一批时在 ``wake`` 事件上等待 ``idle_interval`` 秒；
+      ``Store.tick`` 提交新时钟后 Web 层调用 :meth:`wake` 立即唤醒；
+    * 单批出错只记录到 ``last_error`` 并退避，线程不会因瞬时数据库
+      错误退出，下一轮继续尝试。
+    """
+
+    def __init__(self, store, batch_size=OFFER_CLEANUP_BATCH,
+                 idle_interval=OFFER_CLEANUP_IDLE):
+        self.store = store
+        self.batch_size = max(1, int(batch_size))
+        self.idle_interval = max(0.0, float(idle_interval))
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._thread = None
+        self.deleted_total = 0
+        self.batches = 0
+        self.last_error = ""
+
+    def start(self):
+        if self._thread is not None and self._thread.is_alive():
+            return self
+        self._stop.clear()
+        self._wake.clear()
+        self._thread = threading.Thread(
+            target=self._run, name="offer-cleaner", daemon=True)
+        self._thread.start()
+        return self
+
+    def wake(self):
+        """通知有新的快进 / 新积压，立刻检查一批。"""
+        self._wake.set()
+
+    def stop(self, timeout=2.0):
+        self._stop.set()
+        self._wake.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout)
+
+    def status(self):
+        return {
+            "alive": bool(self._thread is not None and self._thread.is_alive()),
+            "batch_size": self.batch_size,
+            "deleted_total": self.deleted_total,
+            "batches": self.batches,
+            "last_error": self.last_error,
+        }
+
+    def _run(self):
+        while not self._stop.is_set():
+            try:
+                deleted = self.store.cleanup_expired_offers(self.batch_size)
+                if deleted:
+                    self.deleted_total += deleted
+                    self.batches += 1
+                    self.last_error = ""
+                    if deleted >= self.batch_size:
+                        # 整批删满：大概率还有积压，连续删批
+                        continue
+            except Exception as exc:  # 后台清理线程必须存活到进程结束
+                self.last_error = "%s: %s" % (type(exc).__name__, exc)
+                self._stop.wait(1.0)
+                continue
+            # 本批不足上限：积压可能已清完，等待 tick 唤醒或定时轮询
+            self._wake.wait(self.idle_interval)
+            self._wake.clear()

@@ -1,7 +1,7 @@
 """退池演练 Web 界面（Flask）。"""
 import os
 
-from flask import Flask, flash, redirect, render_template, request, url_for
+from flask import Flask, flash, jsonify, redirect, render_template, request, url_for
 
 import store as domain
 from store import RuleError
@@ -12,6 +12,15 @@ app.secret_key = os.environ.get("DRILL_SECRET", "retire-drill-demo")
 DB_PATH = os.environ.get("DRILL_DB", os.path.join(os.path.dirname(__file__), "data", "drill.db"))
 os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 STORE = domain.Store(DB_PATH)
+
+# 过期邀约后台分批清理：批次大小 / 空闲轮询间隔可用环境变量调（测试时调小）。
+CLEANER = domain.OfferCleaner(
+    STORE,
+    batch_size=int(os.environ.get("CLEANUP_BATCH", str(domain.OFFER_CLEANUP_BATCH))),
+    idle_interval=float(os.environ.get("CLEANUP_INTERVAL", str(domain.OFFER_CLEANUP_IDLE))),
+)
+# 启动即清理：沿用同一 SQLite 数据卷，重启后自动续清未删完的过期邀约。
+CLEANER.start()
 
 
 def page_context():
@@ -26,7 +35,18 @@ def page_context():
         handover_note=handover_note,
         blockers=blockers,
         events=STORE.events(),
+        cleanup_pending=STORE.pending_offer_count(),
     )
+
+
+@app.get("/cleanup/status")
+def cleanup_status():
+    """过期邀约清理进度（页面轮询用）：pending 是仍在表里的过期邀约条数。"""
+    return jsonify({
+        "pending": STORE.pending_offer_count(),
+        "clock": STORE.clock,
+        **CLEANER.status(),
+    })
 
 
 @app.get("/")
@@ -59,7 +79,10 @@ def set_pool():
 def tick():
     def act():
         new = STORE.tick(request.form.get("seconds", ""))
-        return {"ok": True, "message": "演练时钟推进到 %s" % domain.from_epoch(new)}
+        # 新时钟已提交：立即唤醒后台分批清理过期邀约，请求本身不等删除。
+        CLEANER.wake()
+        return {"ok": True, "message": "演练时钟推进到 %s；过期邀约已视为删除，"
+                                        "后台分批清理中" % domain.from_epoch(new)}
     return _run(act)
 
 
@@ -141,4 +164,7 @@ def reset():
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8000")), debug=False)
+    # threaded=True：后台清理短事务期间，页面 / 其他写请求仍可并发提交
+    # （SQLite BEGIN IMMEDIATE + busy_timeout 负责串行化写者）。
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8000")),
+            debug=False, threaded=True)
